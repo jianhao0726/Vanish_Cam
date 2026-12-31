@@ -69,6 +69,19 @@
         </label>
 
         <label class="toggle-row">
+          <span>Background Blur (L)</span>
+          <input id="blurToggle" type="checkbox" />
+        </label>
+
+        <label class="field" id="blurStrengthField">
+          <div class="field-row">
+            <span>Blur Strength</span>
+            <output id="blurStrengthOut">12px</output>
+          </div>
+          <input id="blurStrengthInput" type="range" min="4" max="28" step="1" value="12" disabled />
+        </label>
+
+        <label class="toggle-row">
           <span>Mirror Camera</span>
           <input id="mirrorToggle" type="checkbox" checked />
         </label>
@@ -114,6 +127,9 @@
           </button>
           <button class="dock-btn ghost" id="resetBtn" type="button" title="Reset to visible (R)">
             Reset <kbd>R</kbd>
+          </button>
+          <button class="dock-btn ghost" id="blurBtn" type="button" title="Toggle background blur (L)">
+            Blur <kbd>L</kbd>
           </button>
           <button class="dock-btn ghost" id="debugBtn" type="button" title="Show forehead zone &amp; hand landmarks (D)">
             Debug <kbd>D</kbd>

@@ -26,11 +26,11 @@ const SEGMENTER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter_landscape/float16/latest/selfie_segmenter_landscape.tflite";
 
 const BG_COUNTDOWN_SEC = 3.0;
-const BG_CAPTURE_FRAMES = 18;
+const BG_CAPTURE_FRAMES = 1;
 const FACE_CACHE_SEC = 1.0;
-const MASK_EMA_ALPHA = 0.65;
-const MASK_LOW = 0.24;
-const MASK_HIGH = 0.72;
+const MASK_EMA_ALPHA = 0.72;
+const MASK_LOW = 0.35;
+const MASK_HIGH = 0.65;
 const SEG_WIDTH = 320;
 const SEG_HEIGHT = 180;
 
@@ -55,6 +55,7 @@ const startNote = document.getElementById("startNote");
 const captureBgBtn = document.getElementById("captureBgBtn");
 const toggleVanishBtn = document.getElementById("toggleVanishBtn");
 const resetBtn = document.getElementById("resetBtn");
+const blurBtn = document.getElementById("blurBtn");
 const debugBtn = document.getElementById("debugBtn");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
 
@@ -66,6 +67,9 @@ const fadeDurationInput = document.getElementById("fadeDurationInput");
 const fadeDurationOut = document.getElementById("fadeDurationOut");
 const holdTimeInput = document.getElementById("holdTimeInput");
 const holdTimeOut = document.getElementById("holdTimeOut");
+const blurToggle = document.getElementById("blurToggle");
+const blurStrengthInput = document.getElementById("blurStrengthInput");
+const blurStrengthOut = document.getElementById("blurStrengthOut");
 const mirrorToggle = document.getElementById("mirrorToggle");
 const debugToggle = document.getElementById("debugToggle");
 const hudToggle = document.getElementById("hudToggle");
@@ -88,6 +92,10 @@ const segInputCtx = segInputCanvas.getContext("2d");
 const maskCanvas = document.createElement("canvas");
 const maskCtx = maskCanvas.getContext("2d");
 
+const blurCanvas = document.createElement("canvas");
+const blurCtx = blurCanvas.getContext("2d");
+const supportsCanvasFilter = typeof outCtx.filter === "string";
+
 // Runtime state
 let handLandmarker = null;
 let faceDetector = null;
@@ -97,6 +105,8 @@ let running = false;
 let rafId = null;
 
 let mirror = true;
+let blurBackground = false;
+let blurAmount = 12;
 let showDebug = false;
 let showHud = true;
 
@@ -235,8 +245,8 @@ async function startCamera(deviceId = null) {
   }
 
   const videoConstraints = deviceId
-    ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-    : { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } };
+    ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    : { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 } };
 
   mediaStream = await navigator.mediaDevices.getUserMedia({
     video: videoConstraints,
@@ -306,6 +316,20 @@ function processBackgroundCapture(nowSec) {
 
   const w = rawCanvas.width;
   const h = rawCanvas.height;
+
+  // Capture a single razor-sharp frame (avoids ghosting/blur from multi-frame averaging)
+  if (BG_CAPTURE_FRAMES <= 1) {
+    bgCtx.drawImage(rawCanvas, 0, 0, w, h);
+    bgAccum = null;
+    bgFrameCount = 0;
+    bgMode = "idle";
+    hasBackground = true;
+    toggleVanishBtn.disabled = false;
+    setBanner(null);
+    triggerFlash();
+    return true;
+  }
+
   const frameData = rawCtx.getImageData(0, 0, w, h).data;
 
   if (!bgAccum || bgAccum.length !== w * h * 3) {
@@ -412,28 +436,50 @@ function detectGesture(nowSec, tsMs) {
   };
 }
 
-function renderSmoothFade(easedVis, tsMs) {
-  const w = rawCanvas.width;
-  const h = rawCanvas.height;
+function drawBackgroundLayer(srcCanvas, w, h) {
+  outCtx.save();
+  outCtx.globalAlpha = 1;
 
-  if (!hasBackground || easedVis >= 0.999) {
-    outCtx.drawImage(rawCanvas, 0, 0, w, h);
+  if (!blurBackground || blurAmount <= 0) {
+    outCtx.filter = "none";
+    outCtx.drawImage(srcCanvas, 0, 0, w, h);
+    outCtx.restore();
     return;
   }
 
-  if (easedVis <= 0.001) {
-    outCtx.drawImage(bgCanvas, 0, 0, w, h);
-    return;
+  if (supportsCanvasFilter) {
+    // Overscan slightly so blur doesn't darken the frame edges
+    const pad = blurAmount * 2;
+    outCtx.filter = `blur(${blurAmount}px)`;
+    outCtx.drawImage(srcCanvas, -pad, -pad, w + pad * 2, h + pad * 2);
+    outCtx.filter = "none";
+  } else {
+    // Fallback downscale/upscale blur for browsers without ctx.filter support
+    const scale = Math.max(0.06, 1 / (1 + blurAmount * 0.45));
+    const bw = Math.max(16, Math.round(w * scale));
+    const bh = Math.max(16, Math.round(h * scale));
+    if (blurCanvas.width !== bw || blurCanvas.height !== bh) {
+      blurCanvas.width = bw;
+      blurCanvas.height = bh;
+    }
+    blurCtx.imageSmoothingEnabled = true;
+    blurCtx.drawImage(srcCanvas, 0, 0, bw, bh);
+    outCtx.imageSmoothingEnabled = true;
+    outCtx.imageSmoothingQuality = "high";
+    outCtx.drawImage(blurCanvas, 0, 0, w, h);
   }
 
+  outCtx.restore();
+}
+
+function buildPersonCanvas(w, h, tsMs) {
   // Downscale input for blazing-fast segmentation mask extraction
   segInputCtx.drawImage(rawCanvas, 0, 0, SEG_WIDTH, SEG_HEIGHT);
   const segResult = imageSegmenter.segmentForVideo(segInputCanvas, tsMs);
   const masks = segResult.confidenceMasks;
 
   if (!masks || masks.length === 0) {
-    outCtx.drawImage(rawCanvas, 0, 0, w, h);
-    return;
+    return false;
   }
 
   // Single-output selfie_segmenter uses index 0 for person; multi-output uses index 1
@@ -476,8 +522,7 @@ function renderSmoothFade(easedVis, tsMs) {
   // Free WASM mask buffers every frame
   for (const m of masks) m.close();
 
-  // GPU-accelerated compositing:
-  // output = background + (personMask * live) * easedVis
+  // GPU-accelerated person cutout
   personCtx.save();
   personCtx.clearRect(0, 0, w, h);
   personCtx.globalCompositeOperation = "source-over";
@@ -488,9 +533,47 @@ function renderSmoothFade(easedVis, tsMs) {
   personCtx.drawImage(rawCanvas, 0, 0, w, h);
   personCtx.restore();
 
+  return true;
+}
+
+function renderSmoothFade(easedVis, tsMs) {
+  const w = rawCanvas.width;
+  const h = rawCanvas.height;
+
+  // Fully visible (or no background captured yet)
+  if (!hasBackground || easedVis >= 0.999) {
+    if (!blurBackground) {
+      outCtx.drawImage(rawCanvas, 0, 0, w, h);
+      return;
+    }
+    const ok = buildPersonCanvas(w, h, tsMs);
+    drawBackgroundLayer(rawCanvas, w, h);
+    if (ok) {
+      outCtx.save();
+      outCtx.globalAlpha = 1;
+      outCtx.drawImage(personCanvas, 0, 0, w, h);
+      outCtx.restore();
+    } else {
+      outCtx.drawImage(rawCanvas, 0, 0, w, h);
+    }
+    return;
+  }
+
+  // Fully vanished
+  if (easedVis <= 0.001) {
+    drawBackgroundLayer(bgCanvas, w, h);
+    return;
+  }
+
+  // Smooth dissolve transition: background + (personMask * live) * easedVis
+  const ok = buildPersonCanvas(w, h, tsMs);
+  if (!ok) {
+    drawBackgroundLayer(rawCanvas, w, h);
+    return;
+  }
+
+  drawBackgroundLayer(bgCanvas, w, h);
   outCtx.save();
-  outCtx.globalAlpha = 1;
-  outCtx.drawImage(bgCanvas, 0, 0, w, h);
   outCtx.globalAlpha = easedVis;
   outCtx.drawImage(personCanvas, 0, 0, w, h);
   outCtx.restore();
@@ -693,6 +776,19 @@ resetBtn.addEventListener("click", () => {
   holdTracker.reset();
   prevMask = null;
 });
+function setBlurEnabled(enabled) {
+  blurBackground = Boolean(enabled);
+  blurToggle.checked = blurBackground;
+  blurStrengthInput.disabled = !blurBackground;
+  blurBtn.classList.toggle("active", blurBackground);
+  if (!blurBackground) {
+    prevMask = null;
+  }
+}
+
+blurBtn.addEventListener("click", () => {
+  setBlurEnabled(!blurBackground);
+});
 debugBtn.addEventListener("click", () => {
   showDebug = !showDebug;
   debugToggle.checked = showDebug;
@@ -728,6 +824,15 @@ holdTimeInput.addEventListener("input", () => {
   holdTimeOut.textContent = `${val.toFixed(2)}s`;
 });
 
+blurToggle.addEventListener("change", () => {
+  setBlurEnabled(blurToggle.checked);
+});
+
+blurStrengthInput.addEventListener("input", () => {
+  blurAmount = parseInt(blurStrengthInput.value, 10);
+  blurStrengthOut.textContent = `${blurAmount}px`;
+});
+
 mirrorToggle.addEventListener("change", () => {
   mirror = mirrorToggle.checked;
 });
@@ -758,6 +863,8 @@ window.addEventListener("keydown", (e) => {
     stateMachine.forceVisible();
     holdTracker.reset();
     prevMask = null;
+  } else if (key === "l") {
+    setBlurEnabled(!blurBackground);
   } else if (key === "d") {
     showDebug = !showDebug;
     debugToggle.checked = showDebug;
