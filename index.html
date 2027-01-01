@@ -8,7 +8,7 @@
     name="description"
     content="Hold two fingers to your forehead to smoothly vanish and reappear in your live webcam. 100% in-browser and private."
   />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=3" />
 </head>
 <body>
   <div class="app">
@@ -95,6 +95,10 @@
           <span>Show Controls HUD (H)</span>
           <input id="hudToggle" type="checkbox" checked />
         </label>
+
+        <button class="settings-action-btn" id="resetBgBtn" type="button" title="Clear and re-learn background for a new room">
+          Re-learn Background
+        </button>
       </aside>
 
       <!-- Center start / loading / error overlay -->
@@ -103,7 +107,7 @@
           <div class="brand-badge">VanishCam</div>
           <h1>Vanish with two fingers to your forehead</h1>
           <p class="subtitle">
-            Hold your index &amp; middle fingers together at your forehead to smoothly dissolve away — do it again to reappear. Everything runs locally in your browser; no video ever leaves your device.
+            Hold your index &amp; middle fingers together at your forehead to vanish to your background automatically — no manual capture needed. Do it again to restore your live webcam.
           </p>
           <button class="primary-btn" id="startBtn" type="button">Enable Camera</button>
           <p class="overlay-note" id="startNote">Works best in Chrome or Edge with steady lighting.</p>
@@ -119,13 +123,10 @@
       <!-- Bottom controls dock -->
       <footer class="hud-bottom hidden" id="hudBottom">
         <div class="dock">
-          <button class="dock-btn accent" id="captureBgBtn" type="button" title="Capture empty room background (Space)">
-            Capture Background <kbd>Space</kbd>
-          </button>
-          <button class="dock-btn" id="toggleVanishBtn" type="button" title="Manually toggle vanish / reappear (V)" disabled>
+          <button class="dock-btn accent" id="toggleVanishBtn" type="button" title="Manually toggle vanish / reappear (V)">
             Vanish / Appear <kbd>V</kbd>
           </button>
-          <button class="dock-btn ghost" id="resetBtn" type="button" title="Reset to visible (R)">
+          <button class="dock-btn ghost" id="resetBtn" type="button" title="Restore live view (R)">
             Reset <kbd>R</kbd>
           </button>
           <button class="dock-btn ghost" id="blurBtn" type="button" title="Toggle background blur (L)">
@@ -136,12 +137,12 @@
           </button>
         </div>
         <p class="hint-line">
-          Tip: Hold <strong>2 fingers together</strong> at your forehead until the ring fills to vanish or reappear.
+          Tip: Background is learned automatically — hold <strong>2 fingers together</strong> at your forehead to vanish or return.
         </p>
       </footer>
     </main>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=3"></script>
 </body>
 </html>

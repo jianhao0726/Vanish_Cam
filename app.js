@@ -25,14 +25,20 @@ const FACE_MODEL_URL =
 const SEGMENTER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter_landscape/float16/latest/selfie_segmenter_landscape.tflite";
 
-const BG_COUNTDOWN_SEC = 3.0;
-const BG_CAPTURE_FRAMES = 1;
 const FACE_CACHE_SEC = 1.0;
 const MASK_EMA_ALPHA = 0.72;
 const MASK_LOW = 0.35;
 const MASK_HIGH = 0.65;
 const SEG_WIDTH = 320;
 const SEG_HEIGHT = 180;
+
+// Automatic person-free background learning settings
+const BG_PERSON_THRESHOLD = 0.14; // Pixels above this are treated as person/shadow
+const BG_DILATE_RADIUS = 8;       // Safety pad on 320x180 mask so hair/edges never leak into bg
+const BG_LEARN_ALPHA = 0.08;      // Gradual adaptation to lighting shifts
+const BG_LEARN_EVERY_N = 4;       // Update learned bg every Nth visible frame for high FPS
+const BG_WARMUP_FRAMES = 6;       // Update every frame during initial startup
+const BG_HOLE_BLUR_PX = 20;       // Softens ONLY never-seen occluded areas behind you
 
 // DOM references
 const stage = document.getElementById("stage");
@@ -45,14 +51,11 @@ const hudBottom = document.getElementById("hudBottom");
 const statusPill = document.getElementById("statusPill");
 const statusText = document.getElementById("statusText");
 const fpsBadge = document.getElementById("fpsBadge");
-const centerBanner = document.getElementById("centerBanner");
-const captureFlash = document.getElementById("captureFlash");
 
 const startOverlay = document.getElementById("startOverlay");
 const startBtn = document.getElementById("startBtn");
 const startNote = document.getElementById("startNote");
 
-const captureBgBtn = document.getElementById("captureBgBtn");
 const toggleVanishBtn = document.getElementById("toggleVanishBtn");
 const resetBtn = document.getElementById("resetBtn");
 const blurBtn = document.getElementById("blurBtn");
@@ -73,13 +76,26 @@ const blurStrengthOut = document.getElementById("blurStrengthOut");
 const mirrorToggle = document.getElementById("mirrorToggle");
 const debugToggle = document.getElementById("debugToggle");
 const hudToggle = document.getElementById("hudToggle");
+const resetBgBtn = document.getElementById("resetBgBtn");
 
-// Offscreen canvases for zero-flip mismatch & fast GPU-accelerated blending
+// Offscreen canvases for zero-flip mismatch & fast GPU-accelerated compositing
 const rawCanvas = document.createElement("canvas");
-const rawCtx = rawCanvas.getContext("2d");
+const rawCtx = rawCanvas.getContext("2d", { willReadFrequently: true });
 
 const bgCanvas = document.createElement("canvas");
 const bgCtx = bgCanvas.getContext("2d");
+
+const bgFillCanvas = document.createElement("canvas");
+const bgFillCtx = bgFillCanvas.getContext("2d");
+
+const bgBlurCanvas = document.createElement("canvas");
+const bgBlurCtx = bgBlurCanvas.getContext("2d");
+
+const bgHoleMaskCanvas = document.createElement("canvas");
+const bgHoleMaskCtx = bgHoleMaskCanvas.getContext("2d");
+
+const bgTempCanvas = document.createElement("canvas");
+const bgTempCtx = bgTempCanvas.getContext("2d");
 
 const personCanvas = document.createElement("canvas");
 const personCtx = personCanvas.getContext("2d");
@@ -110,13 +126,22 @@ let blurAmount = 12;
 let showDebug = false;
 let showHud = true;
 
-let hasBackground = false;
-let bgMode = "idle"; // "idle" | "countdown" | "capturing"
-let bgCountdownStart = 0;
-let bgAccum = null; // Float32Array RGB accumulator
-let bgFrameCount = 0;
+// Automatic learned background state
+let bgPixels = null;       // Float32Array (w * h * 3)
+let bgKnown = null;        // Uint8Array (w * h): 1 = confirmed empty room pixel
+let bgKnownCount = 0;
+let bgDirty = false;
+let bgHasCanvas = false;
+let bgLastRebuildSec = -1e9;
+let learnFrameCount = 0;
+let bgMapW = 0;
+let bgMapH = 0;
+let bgMapMW = 0;
+let bgMapMH = 0;
+let bgMapX = null;
+let bgMapY = null;
 
-let prevMask = null; // Float32Array for temporal EMA smoothing
+let prevMask = null;       // Float32Array for temporal EMA smoothing
 let maskImageData = null;
 
 let lastForeheadZone = null;
@@ -132,24 +157,6 @@ const stateMachine = new VanishStateMachine(0.85);
 function setStatus(state, label) {
   statusPill.dataset.state = state;
   statusText.textContent = label;
-}
-
-function setBanner(text) {
-  if (!text) {
-    centerBanner.classList.add("hidden");
-    return;
-  }
-  centerBanner.textContent = text;
-  centerBanner.classList.remove("hidden");
-}
-
-function triggerFlash() {
-  captureFlash.classList.add("active");
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      captureFlash.classList.remove("active");
-    });
-  });
 }
 
 function nextTimestampMs(nowSec) {
@@ -260,7 +267,19 @@ async function startCamera(deviceId = null) {
   await populateCameras(track?.getSettings?.().deviceId ?? null);
 
   syncCanvasSizes();
+  resetLearnedBackground();
   lastVideoTime = -1;
+}
+
+function resetLearnedBackground() {
+  bgPixels = null;
+  bgKnown = null;
+  bgKnownCount = 0;
+  bgDirty = false;
+  bgHasCanvas = false;
+  bgLastRebuildSec = -1e9;
+  learnFrameCount = 0;
+  prevMask = null;
 }
 
 function syncCanvasSizes() {
@@ -273,101 +292,385 @@ function syncCanvasSizes() {
     rawCanvas.height = h;
     bgCanvas.width = w;
     bgCanvas.height = h;
+    bgFillCanvas.width = w;
+    bgFillCanvas.height = h;
+    bgBlurCanvas.width = w;
+    bgBlurCanvas.height = h;
+    bgHoleMaskCanvas.width = w;
+    bgHoleMaskCanvas.height = h;
+    bgTempCanvas.width = w;
+    bgTempCanvas.height = h;
     personCanvas.width = w;
     personCanvas.height = h;
 
-    // Reset background if camera resolution changed
-    hasBackground = false;
-    toggleVanishBtn.disabled = true;
-    bgAccum = null;
-    bgFrameCount = 0;
-    prevMask = null;
+    resetLearnedBackground();
     stateMachine.forceVisible();
   }
 }
 
-function beginBackgroundCapture(skipCountdown = false) {
-  if (!running) return;
-  stateMachine.forceVisible();
-  holdTracker.reset();
-  prevMask = null;
-  bgAccum = null;
-  bgFrameCount = 0;
+/**
+ * Exact O(w * h) separable binary mask dilation using two-pass distance checks.
+ * Pads the person silhouette so hair fringes, clothes, and edges never leak into
+ * the automatically learned background.
+ */
+function dilateBinaryMask(src, w, h, radius) {
+  const horiz = new Uint8Array(w * h);
+  const out = new Uint8Array(w * h);
 
-  if (skipCountdown) {
-    bgMode = "capturing";
-  } else {
-    bgMode = "countdown";
-    bgCountdownStart = performance.now() / 1000;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let lastOne = -1e9;
+    for (let x = 0; x < w; x++) {
+      if (src[row + x]) lastOne = x;
+      if (x - lastOne <= radius) horiz[row + x] = 1;
+    }
+    lastOne = 1e9;
+    for (let x = w - 1; x >= 0; x--) {
+      if (src[row + x]) lastOne = x;
+      if (lastOne - x <= radius) horiz[row + x] = 1;
+    }
+  }
+
+  for (let x = 0; x < w; x++) {
+    let lastOne = -1e9;
+    for (let y = 0; y < h; y++) {
+      if (horiz[y * w + x]) lastOne = y;
+      if (y - lastOne <= radius) out[y * w + x] = 1;
+    }
+    lastOne = 1e9;
+    for (let y = h - 1; y >= 0; y--) {
+      if (horiz[y * w + x]) lastOne = y;
+      if (lastOne - y <= radius) out[y * w + x] = 1;
+    }
+  }
+
+  return out;
+}
+
+function ensureBgIndexMaps(w, h, mw, mh) {
+  if (bgMapW === w && bgMapH === h && bgMapMW === mw && bgMapMH === mh) return;
+  bgMapW = w;
+  bgMapH = h;
+  bgMapMW = mw;
+  bgMapMH = mh;
+  bgMapX = new Int32Array(w);
+  bgMapY = new Int32Array(h);
+  for (let x = 0; x < w; x++) {
+    bgMapX[x] = Math.min(mw - 1, Math.floor((x * mw) / w));
+  }
+  for (let y = 0; y < h; y++) {
+    bgMapY[y] = Math.min(mh - 1, Math.floor((y * mh) / h)) * mw;
   }
 }
 
-function processBackgroundCapture(nowSec) {
-  if (bgMode === "idle") return false;
+/**
+ * Runs segmentation once per frame (when needed) and returns:
+ *   { raw: Float32Array, mw, mh } — caller must NOT close masks after this returns.
+ * Updates maskCanvas & personCanvas only when buildCutout is true.
+ */
+function runSegmentation(tsMs, w, h, buildCutout, learnBg) {
+  segInputCtx.drawImage(rawCanvas, 0, 0, SEG_WIDTH, SEG_HEIGHT);
+  const segResult = imageSegmenter.segmentForVideo(segInputCanvas, tsMs);
+  const masks = segResult.confidenceMasks;
+  if (!masks || masks.length === 0) return false;
 
-  if (bgMode === "countdown") {
-    const remaining = BG_COUNTDOWN_SEC - (nowSec - bgCountdownStart);
-    if (remaining > 0) {
-      setBanner(`Step out of frame... ${Math.ceil(remaining)}`);
-      return true;
+  // Single-output selfie_segmenter uses index 0 for person; multi-output uses index 1
+  const personMask = masks.length >= 2 ? masks[1] : masks[0];
+  const mw = personMask.width;
+  const mh = personMask.height;
+  const raw = personMask.getAsFloat32Array();
+  const len = mw * mh;
+
+  if (learnBg) {
+    updateAutoBackground(raw, mw, mh, w, h);
+  }
+
+  if (buildCutout) {
+    if (maskCanvas.width !== mw || maskCanvas.height !== mh) {
+      maskCanvas.width = mw;
+      maskCanvas.height = mh;
+      maskImageData = maskCtx.createImageData(mw, mh);
+      prevMask = new Float32Array(len);
+    } else if (!prevMask || prevMask.length !== len) {
+      prevMask = new Float32Array(len);
     }
-    bgMode = "capturing";
-  }
 
-  const w = rawCanvas.width;
-  const h = rawCanvas.height;
+    const pixels = maskImageData.data;
+    const denom = Math.max(0.001, MASK_HIGH - MASK_LOW);
+    const invEma = 1 - MASK_EMA_ALPHA;
 
-  // Capture a single razor-sharp frame (avoids ghosting/blur from multi-frame averaging)
-  if (BG_CAPTURE_FRAMES <= 1) {
-    bgCtx.drawImage(rawCanvas, 0, 0, w, h);
-    bgAccum = null;
-    bgFrameCount = 0;
-    bgMode = "idle";
-    hasBackground = true;
-    toggleVanishBtn.disabled = false;
-    setBanner(null);
-    triggerFlash();
-    return true;
-  }
+    for (let i = 0; i < len; i++) {
+      let v = (raw[i] - MASK_LOW) / denom;
+      if (v < 0) v = 0;
+      else if (v > 1) v = 1;
 
-  const frameData = rawCtx.getImageData(0, 0, w, h).data;
+      const smoothed = MASK_EMA_ALPHA * v + invEma * prevMask[i];
+      prevMask[i] = smoothed;
 
-  if (!bgAccum || bgAccum.length !== w * h * 3) {
-    bgAccum = new Float32Array(w * h * 3);
-    bgFrameCount = 0;
-  }
-
-  for (let i = 0, p = 0; i < frameData.length; i += 4, p += 3) {
-    bgAccum[p] += frameData[i];
-    bgAccum[p + 1] += frameData[i + 1];
-    bgAccum[p + 2] += frameData[i + 2];
-  }
-  bgFrameCount += 1;
-
-  const pct = Math.round((bgFrameCount / BG_CAPTURE_FRAMES) * 100);
-  setBanner(`Capturing empty background... ${pct}%`);
-
-  if (bgFrameCount >= BG_CAPTURE_FRAMES) {
-    const avg = bgCtx.createImageData(w, h);
-    const out = avg.data;
-    const inv = 1 / bgFrameCount;
-    for (let i = 0, p = 0; i < out.length; i += 4, p += 3) {
-      out[i] = Math.round(bgAccum[p] * inv);
-      out[i + 1] = Math.round(bgAccum[p + 1] * inv);
-      out[i + 2] = Math.round(bgAccum[p + 2] * inv);
-      out[i + 3] = 255;
+      const p = i * 4;
+      pixels[p] = 255;
+      pixels[p + 1] = 255;
+      pixels[p + 2] = 255;
+      pixels[p + 3] = Math.round(smoothed * 255);
     }
-    bgCtx.putImageData(avg, 0, 0);
-    bgAccum = null;
-    bgFrameCount = 0;
-    bgMode = "idle";
-    hasBackground = true;
-    toggleVanishBtn.disabled = false;
-    setBanner(null);
-    triggerFlash();
+
+    maskCtx.putImageData(maskImageData, 0, 0);
+
+    personCtx.save();
+    personCtx.clearRect(0, 0, w, h);
+    personCtx.globalCompositeOperation = "source-over";
+    personCtx.imageSmoothingEnabled = true;
+    personCtx.imageSmoothingQuality = "high";
+    personCtx.drawImage(maskCanvas, 0, 0, w, h);
+    personCtx.globalCompositeOperation = "source-in";
+    personCtx.drawImage(rawCanvas, 0, 0, w, h);
+    personCtx.restore();
   }
 
+  // Free WASM mask buffers every frame
+  for (const m of masks) m.close();
   return true;
+}
+
+/**
+ * Automatically learns every confirmed person-free pixel from the live webcam.
+ * Pixels covered by the user (plus a dilated safety margin) are never written.
+ */
+function updateAutoBackground(rawMask, mw, mh, w, h) {
+  const total = w * h;
+  if (!bgPixels || bgPixels.length !== total * 3 || !bgKnown || bgKnown.length !== total) {
+    bgPixels = new Float32Array(total * 3);
+    bgKnown = new Uint8Array(total);
+    bgKnownCount = 0;
+    bgHasCanvas = false;
+  }
+
+  // Build padded person mask at low res so edges/hair/shadows don't contaminate background
+  const bin = new Uint8Array(mw * mh);
+  for (let i = 0; i < rawMask.length; i++) {
+    if (rawMask[i] > BG_PERSON_THRESHOLD) bin[i] = 1;
+  }
+  const padded = dilateBinaryMask(bin, mw, mh, BG_DILATE_RADIUS);
+
+  ensureBgIndexMaps(w, h, mw, mh);
+  const frame = rawCtx.getImageData(0, 0, w, h).data;
+  const invAlpha = 1 - BG_LEARN_ALPHA;
+  let updated = false;
+
+  for (let y = 0; y < h; y++) {
+    const maskRowOffset = bgMapY[y];
+    const rowPx = y * w;
+    for (let x = 0; x < w; x++) {
+      if (padded[maskRowOffset + bgMapX[x]]) continue;
+
+      const idx = rowPx + x;
+      const p3 = idx * 3;
+      const p4 = idx * 4;
+      const r = frame[p4];
+      const g = frame[p4 + 1];
+      const b = frame[p4 + 2];
+
+      if (bgKnown[idx] === 0) {
+        bgPixels[p3] = r;
+        bgPixels[p3 + 1] = g;
+        bgPixels[p3 + 2] = b;
+        bgKnown[idx] = 1;
+        bgKnownCount += 1;
+        updated = true;
+      } else {
+        bgPixels[p3] = BG_LEARN_ALPHA * r + invAlpha * bgPixels[p3];
+        bgPixels[p3 + 1] = BG_LEARN_ALPHA * g + invAlpha * bgPixels[p3 + 1];
+        bgPixels[p3 + 2] = BG_LEARN_ALPHA * b + invAlpha * bgPixels[p3 + 2];
+        updated = true;
+      }
+    }
+  }
+
+  if (updated) bgDirty = true;
+}
+
+/**
+ * Renders the learned background to bgCanvas:
+ *  - Every real revealed background pixel (bgKnown === 1) is copied RAZOR SHARP.
+ *  - Any still-occluded region behind you (bgKnown === 0) is smoothly filled via
+ *    distance-weighted horizontal interpolation + soft blur ONLY inside the hole,
+ *    so there is never a ghost silhouette or streak lines even if you vanish immediately.
+ */
+function rebuildBackgroundCanvas(w, h, nowSec) {
+  if (!bgPixels || !bgKnown || bgKnownCount === 0) {
+    // Fallback if literally 100% of frame was covered so far
+    bgCtx.drawImage(rawCanvas, 0, 0, w, h);
+    bgHasCanvas = true;
+    bgDirty = false;
+    bgLastRebuildSec = nowSec;
+    return;
+  }
+
+  const total = w * h;
+  const imgData = bgFillCtx.createImageData(w, h);
+  const out = imgData.data;
+  const holeImg = bgHoleMaskCtx.createImageData(w, h);
+  const holeOut = holeImg.data;
+  const rowHasKnown = new Uint8Array(h);
+  let hasAnyHole = bgKnownCount < total;
+
+  // Scratch row arrays for distance-weighted horizontal fill
+  const leftDist = new Int32Array(w);
+  const leftR = new Float32Array(w);
+  const leftG = new Float32Array(w);
+  const leftB = new Float32Array(w);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let lastX = -1;
+    let lr = 0, lg = 0, lb = 0;
+
+    // Left-to-right pass
+    for (let x = 0; x < w; x++) {
+      const idx = row + x;
+      if (bgKnown[idx]) {
+        const p3 = idx * 3;
+        lr = bgPixels[p3];
+        lg = bgPixels[p3 + 1];
+        lb = bgPixels[p3 + 2];
+        lastX = x;
+        rowHasKnown[y] = 1;
+        leftDist[x] = 0;
+        leftR[x] = lr;
+        leftG[x] = lg;
+        leftB[x] = lb;
+      } else if (lastX >= 0) {
+        leftDist[x] = x - lastX;
+        leftR[x] = lr;
+        leftG[x] = lg;
+        leftB[x] = lb;
+      } else {
+        leftDist[x] = 1e9;
+      }
+    }
+
+    // Right-to-left pass & write exact or interpolated RGB
+    let nextX = -1;
+    let rr = 0, rg = 0, rb = 0;
+    for (let x = w - 1; x >= 0; x--) {
+      const idx = row + x;
+      const p4 = idx * 4;
+      if (bgKnown[idx]) {
+        const p3 = idx * 3;
+        rr = bgPixels[p3];
+        rg = bgPixels[p3 + 1];
+        rb = bgPixels[p3 + 2];
+        nextX = x;
+        out[p4] = Math.round(rr);
+        out[p4 + 1] = Math.round(rg);
+        out[p4 + 2] = Math.round(rb);
+        out[p4 + 3] = 255;
+        holeOut[p4 + 3] = 0; // known pixel stays crisp
+        continue;
+      }
+
+      holeOut[p4] = 255;
+      holeOut[p4 + 1] = 255;
+      holeOut[p4 + 2] = 255;
+      holeOut[p4 + 3] = 255; // mark as hole to soften
+
+      const dL = leftDist[x];
+      const dR = nextX >= 0 ? nextX - x : 1e9;
+      if (dL < 1e9 && dR < 1e9) {
+        const invSum = 1 / (dL + dR);
+        out[p4] = Math.round((leftR[x] * dR + rr * dL) * invSum);
+        out[p4 + 1] = Math.round((leftG[x] * dR + rg * dL) * invSum);
+        out[p4 + 2] = Math.round((leftB[x] * dR + rb * dL) * invSum);
+        out[p4 + 3] = 255;
+      } else if (dL < 1e9) {
+        out[p4] = Math.round(leftR[x]);
+        out[p4 + 1] = Math.round(leftG[x]);
+        out[p4 + 2] = Math.round(leftB[x]);
+        out[p4 + 3] = 255;
+      } else if (dR < 1e9) {
+        out[p4] = Math.round(rr);
+        out[p4 + 1] = Math.round(rg);
+        out[p4 + 2] = Math.round(rb);
+        out[p4 + 3] = 255;
+      } else {
+        out[p4 + 3] = 255;
+      }
+    }
+  }
+
+  // Fill any rare row that was 100% occluded from the nearest known row
+  for (let y = 0; y < h; y++) {
+    if (rowHasKnown[y]) continue;
+    let srcY = -1;
+    for (let offset = 1; offset < h; offset++) {
+      if (y - offset >= 0 && rowHasKnown[y - offset]) {
+        srcY = y - offset;
+        break;
+      }
+      if (y + offset < h && rowHasKnown[y + offset]) {
+        srcY = y + offset;
+        break;
+      }
+    }
+    if (srcY >= 0) {
+      const dstStart = y * w * 4;
+      const srcStart = srcY * w * 4;
+      out.set(out.subarray(srcStart, srcStart + w * 4), dstStart);
+    }
+  }
+
+  bgFillCtx.putImageData(imgData, 0, 0);
+
+  // Draw sharp known pixels directly
+  bgCtx.save();
+  bgCtx.globalAlpha = 1;
+  bgCtx.filter = "none";
+  bgCtx.drawImage(bgFillCanvas, 0, 0, w, h);
+
+  // Soften ONLY never-seen occluded holes so real background pixels stay razor sharp
+  if (hasAnyHole) {
+    bgHoleMaskCtx.putImageData(holeImg, 0, 0);
+
+    bgBlurCtx.save();
+    if (supportsCanvasFilter) {
+      const pad = BG_HOLE_BLUR_PX * 2;
+      bgBlurCtx.filter = `blur(${BG_HOLE_BLUR_PX}px)`;
+      bgBlurCtx.drawImage(bgFillCanvas, -pad, -pad, w + pad * 2, h + pad * 2);
+      bgBlurCtx.filter = "none";
+    } else {
+      const bw = Math.max(24, Math.round(w * 0.08));
+      const bh = Math.max(14, Math.round(h * 0.08));
+      blurCanvas.width = bw;
+      blurCanvas.height = bh;
+      blurCtx.drawImage(bgFillCanvas, 0, 0, bw, bh);
+      bgBlurCtx.imageSmoothingEnabled = true;
+      bgBlurCtx.imageSmoothingQuality = "high";
+      bgBlurCtx.drawImage(blurCanvas, 0, 0, w, h);
+    }
+    bgBlurCtx.restore();
+
+    // Softly feather the hole seam itself so transition from real pixel -> fill is invisible
+    bgTempCtx.save();
+    bgTempCtx.clearRect(0, 0, w, h);
+    bgTempCtx.globalCompositeOperation = "source-over";
+    if (supportsCanvasFilter) {
+      bgTempCtx.filter = "blur(6px)";
+      bgTempCtx.drawImage(bgHoleMaskCanvas, 0, 0, w, h);
+      bgTempCtx.filter = "none";
+    } else {
+      bgTempCtx.drawImage(bgHoleMaskCanvas, 0, 0, w, h);
+    }
+    bgTempCtx.globalCompositeOperation = "source-in";
+    bgTempCtx.drawImage(bgBlurCanvas, 0, 0, w, h);
+    bgTempCtx.restore();
+
+    bgCtx.drawImage(bgTempCanvas, 0, 0, w, h);
+  }
+  bgCtx.restore();
+
+  bgHasCanvas = true;
+  bgDirty = false;
+  bgLastRebuildSec = nowSec;
 }
 
 function detectGesture(nowSec, tsMs) {
@@ -394,7 +697,7 @@ function detectGesture(nowSec, tsMs) {
     foreheadZone = lastForeheadZone;
   }
 
-  // 2. Hand landmarks (supports either hand, raw frame so reappear works while vanished!)
+  // 2. Hand landmarks (supports either hand, runs on raw frame so reappear works while vanished!)
   const handResult = handLandmarker.detectForVideo(rawCanvas, tsMs);
   let poseMatched = false;
   let nearForehead = false;
@@ -448,13 +751,11 @@ function drawBackgroundLayer(srcCanvas, w, h) {
   }
 
   if (supportsCanvasFilter) {
-    // Overscan slightly so blur doesn't darken the frame edges
     const pad = blurAmount * 2;
     outCtx.filter = `blur(${blurAmount}px)`;
     outCtx.drawImage(srcCanvas, -pad, -pad, w + pad * 2, h + pad * 2);
     outCtx.filter = "none";
   } else {
-    // Fallback downscale/upscale blur for browsers without ctx.filter support
     const scale = Math.max(0.06, 1 / (1 + blurAmount * 0.45));
     const bw = Math.max(16, Math.round(w * scale));
     const bh = Math.max(16, Math.round(h * scale));
@@ -472,102 +773,60 @@ function drawBackgroundLayer(srcCanvas, w, h) {
   outCtx.restore();
 }
 
-function buildPersonCanvas(w, h, tsMs) {
-  // Downscale input for blazing-fast segmentation mask extraction
-  segInputCtx.drawImage(rawCanvas, 0, 0, SEG_WIDTH, SEG_HEIGHT);
-  const segResult = imageSegmenter.segmentForVideo(segInputCanvas, tsMs);
-  const masks = segResult.confidenceMasks;
-
-  if (!masks || masks.length === 0) {
-    return false;
-  }
-
-  // Single-output selfie_segmenter uses index 0 for person; multi-output uses index 1
-  const personMask = masks.length >= 2 ? masks[1] : masks[0];
-  const mw = personMask.width;
-  const mh = personMask.height;
-  const raw = personMask.getAsFloat32Array();
-  const len = mw * mh;
-
-  if (maskCanvas.width !== mw || maskCanvas.height !== mh) {
-    maskCanvas.width = mw;
-    maskCanvas.height = mh;
-    maskImageData = maskCtx.createImageData(mw, mh);
-    prevMask = new Float32Array(len);
-  } else if (!prevMask || prevMask.length !== len) {
-    prevMask = new Float32Array(len);
-  }
-
-  const pixels = maskImageData.data;
-  const denom = Math.max(0.001, MASK_HIGH - MASK_LOW);
-  const invEma = 1 - MASK_EMA_ALPHA;
-
-  for (let i = 0; i < len; i++) {
-    let v = (raw[i] - MASK_LOW) / denom;
-    if (v < 0) v = 0;
-    else if (v > 1) v = 1;
-
-    const smoothed = MASK_EMA_ALPHA * v + invEma * prevMask[i];
-    prevMask[i] = smoothed;
-
-    const p = i * 4;
-    pixels[p] = 255;
-    pixels[p + 1] = 255;
-    pixels[p + 2] = 255;
-    pixels[p + 3] = Math.round(smoothed * 255);
-  }
-
-  maskCtx.putImageData(maskImageData, 0, 0);
-
-  // Free WASM mask buffers every frame
-  for (const m of masks) m.close();
-
-  // GPU-accelerated person cutout
-  personCtx.save();
-  personCtx.clearRect(0, 0, w, h);
-  personCtx.globalCompositeOperation = "source-over";
-  personCtx.imageSmoothingEnabled = true;
-  personCtx.imageSmoothingQuality = "high";
-  personCtx.drawImage(maskCanvas, 0, 0, w, h);
-  personCtx.globalCompositeOperation = "source-in";
-  personCtx.drawImage(rawCanvas, 0, 0, w, h);
-  personCtx.restore();
-
-  return true;
-}
-
-function renderSmoothFade(easedVis, tsMs) {
+function renderFrame(state, easedVis, tsMs, nowSec, gestureActive) {
   const w = rawCanvas.width;
   const h = rawCanvas.height;
 
-  // Fully visible (or no background captured yet)
-  if (!hasBackground || easedVis >= 0.999) {
+  // Decide whether to update the automatically learned background this frame
+  const isVisible = state === "visible" && easedVis >= 0.999;
+  const isWarmup = learnFrameCount < BG_WARMUP_FRAMES;
+  const shouldLearn =
+    isVisible &&
+    !gestureActive &&
+    (isWarmup || learnFrameCount % BG_LEARN_EVERY_N === 0);
+
+  if (isVisible && !gestureActive) {
+    learnFrameCount += 1;
+  }
+
+  // Case 1: Fully visible
+  if (isVisible) {
+    const needCutout = blurBackground;
+    let cutoutOk = false;
+    if (needCutout || shouldLearn) {
+      cutoutOk = runSegmentation(tsMs, w, h, needCutout, shouldLearn);
+    }
+
     if (!blurBackground) {
       outCtx.drawImage(rawCanvas, 0, 0, w, h);
-      return;
-    }
-    const ok = buildPersonCanvas(w, h, tsMs);
-    drawBackgroundLayer(rawCanvas, w, h);
-    if (ok) {
-      outCtx.save();
-      outCtx.globalAlpha = 1;
-      outCtx.drawImage(personCanvas, 0, 0, w, h);
-      outCtx.restore();
     } else {
-      outCtx.drawImage(rawCanvas, 0, 0, w, h);
+      drawBackgroundLayer(rawCanvas, w, h);
+      if (cutoutOk) {
+        outCtx.save();
+        outCtx.globalAlpha = 1;
+        outCtx.drawImage(personCanvas, 0, 0, w, h);
+        outCtx.restore();
+      } else {
+        outCtx.drawImage(rawCanvas, 0, 0, w, h);
+      }
     }
     return;
   }
 
-  // Fully vanished
+  // Ensure learned background canvas is freshly built before drawing vanished/fading frame
+  if (!bgHasCanvas || (bgDirty && nowSec - bgLastRebuildSec > 0.25)) {
+    rebuildBackgroundCanvas(w, h, nowSec);
+  }
+
+  // Case 2: Fully vanished — show clean learned background only
   if (easedVis <= 0.001) {
     drawBackgroundLayer(bgCanvas, w, h);
     return;
   }
 
-  // Smooth dissolve transition: background + (personMask * live) * easedVis
-  const ok = buildPersonCanvas(w, h, tsMs);
-  if (!ok) {
+  // Case 3: Smooth dissolve transition between live person and learned background
+  const cutoutOk = runSegmentation(tsMs, w, h, true, false);
+  if (!cutoutOk) {
     drawBackgroundLayer(rawCanvas, w, h);
     return;
   }
@@ -596,14 +855,12 @@ function drawHoldRing(gesture) {
   const endAngle = startAngle + Math.PI * 2 * Math.min(1, gesture.progress);
 
   outCtx.save();
-  // Backing ring
   outCtx.beginPath();
   outCtx.arc(center.x, center.y, radius, 0, Math.PI * 2);
   outCtx.strokeStyle = "rgba(10, 12, 18, 0.72)";
   outCtx.lineWidth = 8;
   outCtx.stroke();
 
-  // Progress arc
   outCtx.beginPath();
   outCtx.arc(center.x, center.y, radius, startAngle, endAngle);
   outCtx.strokeStyle = "#52d6ff";
@@ -649,13 +906,21 @@ function drawDebugOverlay(gesture) {
     outCtx.fillStyle = gesture.nearForehead ? "#55e28d" : "#ffd166";
     outCtx.fill();
   }
+
+  // Show % of background directly observed (without you covering it)
+  if (bgKnown && bgKnown.length > 0) {
+    const pct = Math.round((bgKnownCount / bgKnown.length) * 100);
+    outCtx.fillStyle = "rgba(0,0,0,0.6)";
+    outCtx.fillRect(16, 62, 195, 28);
+    outCtx.fillStyle = "#52d6ff";
+    outCtx.font = "600 13px system-ui, sans-serif";
+    outCtx.fillText(`BG learned: ${pct}% clean`, 26, 81);
+  }
   outCtx.restore();
 }
 
 function updateStatusBadge(state) {
-  if (!hasBackground) {
-    setStatus("nobg", "No background yet");
-  } else if (state === "vanished") {
+  if (state === "vanished") {
     setStatus("vanished", "Vanished");
   } else if (state === "vanishing") {
     setStatus("vanishing", "Vanishing...");
@@ -691,41 +956,24 @@ function loop() {
     rawCtx.drawImage(video, 0, 0, w, h);
     rawCtx.restore();
 
-    const capturing = processBackgroundCapture(nowSec);
     const tsMs = nextTimestampMs(nowSec);
 
-    let gesture = {
-      progress: 0,
-      triggered: false,
-      foreheadZone: null,
-      fingertipCenter: null,
-      handsPx: [],
-      nearForehead: false,
-    };
-
-    if (hasBackground && !capturing) {
-      gesture = detectGesture(nowSec, tsMs);
-      if (gesture.triggered) {
-        stateMachine.toggle(nowSec);
+    // Always detect gesture on the RAW frame so the same action works while vanished
+    const gesture = detectGesture(nowSec, tsMs);
+    if (gesture.triggered) {
+      if (!stateMachine.isVanishedOrVanishing && bgDirty) {
+        rebuildBackgroundCanvas(w, h, nowSec);
       }
+      stateMachine.toggle(nowSec);
     }
 
     const { state, eased } = stateMachine.update(nowSec);
-    renderSmoothFade(eased, tsMs);
+    renderFrame(state, eased, tsMs, nowSec, gesture.active || gesture.progress > 0);
 
     if (showDebug) {
       drawDebugOverlay(gesture);
     }
     drawHoldRing(gesture);
-
-    if (!capturing) {
-      if (!hasBackground && showHud) {
-        setBanner("Press SPACE & step out to capture background");
-      } else {
-        setBanner(null);
-      }
-    }
-
     updateStatusBadge(state);
   }
 
@@ -743,6 +991,24 @@ function toggleFullscreen() {
     stage.requestFullscreen?.().catch(() => {});
   } else {
     document.exitFullscreen?.().catch(() => {});
+  }
+}
+
+function toggleVanishNow() {
+  const nowSec = performance.now() / 1000;
+  if (!stateMachine.isVanishedOrVanishing && bgDirty) {
+    rebuildBackgroundCanvas(rawCanvas.width, rawCanvas.height, nowSec);
+  }
+  stateMachine.toggle(nowSec);
+}
+
+function setBlurEnabled(enabled) {
+  blurBackground = Boolean(enabled);
+  blurToggle.checked = blurBackground;
+  blurStrengthInput.disabled = !blurBackground;
+  blurBtn.classList.toggle("active", blurBackground);
+  if (!blurBackground) {
+    prevMask = null;
   }
 }
 
@@ -767,25 +1033,16 @@ startBtn.addEventListener("click", async () => {
   }
 });
 
-captureBgBtn.addEventListener("click", () => beginBackgroundCapture(false));
-toggleVanishBtn.addEventListener("click", () => {
-  if (hasBackground) stateMachine.toggle(performance.now() / 1000);
-});
+toggleVanishBtn.addEventListener("click", toggleVanishNow);
 resetBtn.addEventListener("click", () => {
   stateMachine.forceVisible();
   holdTracker.reset();
   prevMask = null;
 });
-function setBlurEnabled(enabled) {
-  blurBackground = Boolean(enabled);
-  blurToggle.checked = blurBackground;
-  blurStrengthInput.disabled = !blurBackground;
-  blurBtn.classList.toggle("active", blurBackground);
-  if (!blurBackground) {
-    prevMask = null;
-  }
-}
-
+resetBgBtn.addEventListener("click", () => {
+  stateMachine.forceVisible();
+  resetLearnedBackground();
+});
 blurBtn.addEventListener("click", () => {
   setBlurEnabled(!blurBackground);
 });
@@ -835,6 +1092,7 @@ blurStrengthInput.addEventListener("input", () => {
 
 mirrorToggle.addEventListener("change", () => {
   mirror = mirrorToggle.checked;
+  resetLearnedBackground();
 });
 
 debugToggle.addEventListener("change", () => {
@@ -852,13 +1110,8 @@ window.addEventListener("keydown", (e) => {
   if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
 
   const key = e.key.toLowerCase();
-  if (e.code === "Space") {
-    e.preventDefault();
-    beginBackgroundCapture(false);
-  } else if (key === "b") {
-    beginBackgroundCapture(true);
-  } else if (key === "v") {
-    if (hasBackground) stateMachine.toggle(performance.now() / 1000);
+  if (key === "v") {
+    toggleVanishNow();
   } else if (key === "r") {
     stateMachine.forceVisible();
     holdTracker.reset();
