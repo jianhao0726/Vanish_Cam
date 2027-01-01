@@ -56,6 +56,7 @@ Connect your GitHub repository with:
 | --- | --- |
 | `V` | Manually toggle vanish / reappear |
 | `R` | Restore live view immediately |
+| `M` | Mute / unmute vanish & reappear sound effects (default: ON) |
 | `L` | Toggle background blur on/off (default: OFF) |
 | `D` | Toggle debug overlay (forehead zone, hand landmarks & `%` clean BG learned) |
 | `H` | Toggle HUD overlays |
