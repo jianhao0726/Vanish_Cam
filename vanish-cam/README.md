@@ -46,23 +46,22 @@ Connect your GitHub repository with:
 ## How to Use
 
 1. Click **Enable Camera** and allow webcam access.
-2. Click **Capture Background** (or press **`SPACE`**) and step out of frame during the 3-second countdown. Press **`B`** to capture immediately.
-3. Step back in frame.
-4. **Vanish / Reappear:** Hold **two fingers together against your forehead** until the blue progress ring fills (~0.70 s). Detection runs on the raw video stream, so the exact same gesture brings you back while vanished.
+2. That's it! VanishCam **automatically learns your background** while ignoring you (with a safety margin around your silhouette so you never leave a ghost, and seamless hole-filling for any spot still behind you).
+3. **Vanish:** Hold **two fingers together against your forehead** until the blue progress ring fills (~0.70 s). You smoothly dissolve away to show the background only.
+4. **Restore Live Webcam:** Do the **exact same two-fingers-to-forehead gesture** again to smoothly fade back in.
 
 ### Controls & Shortcuts
 
 | Key | Action |
 | --- | --- |
-| `SPACE` | 3-second countdown to capture empty background |
-| `B` | Capture empty background immediately |
 | `V` | Manually toggle vanish / reappear |
-| `R` | Reset immediately to visible |
-| `D` | Toggle debug overlay (forehead zone & hand landmarks) |
+| `R` | Restore live view immediately |
+| `L` | Toggle background blur on/off (default: OFF) |
+| `D` | Toggle debug overlay (forehead zone, hand landmarks & `%` clean BG learned) |
 | `H` | Toggle HUD overlays |
 | `F` | Toggle fullscreen |
 
-Use the **Settings** button (gear icon) to switch cameras, tune **Fade Duration** and **Gesture Hold Time**, and toggle mirroring.
+Use the **Settings** button (gear icon) to switch cameras, tune **Fade Duration**, **Gesture Hold Time**, **Background Blur / Blur Strength**, toggle mirroring, or click **Re-learn Background** if you move to a new room.
 
 ---
 
