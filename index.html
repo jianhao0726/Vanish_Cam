@@ -82,6 +82,19 @@
         </label>
 
         <label class="toggle-row">
+          <span>Sound Effects (M)</span>
+          <input id="soundToggle" type="checkbox" checked />
+        </label>
+
+        <label class="field" id="soundVolumeField">
+          <div class="field-row">
+            <span>Volume</span>
+            <output id="soundVolumeOut">70%</output>
+          </div>
+          <input id="soundVolumeInput" type="range" min="0" max="100" step="5" value="70" />
+        </label>
+
+        <label class="toggle-row">
           <span>Mirror Camera</span>
           <input id="mirrorToggle" type="checkbox" checked />
         </label>
@@ -129,6 +142,9 @@
           <button class="dock-btn ghost" id="resetBtn" type="button" title="Restore live view (R)">
             Reset <kbd>R</kbd>
           </button>
+          <button class="dock-btn active" id="soundBtn" type="button" title="Toggle sound effects (M)">
+            Sound <kbd>M</kbd>
+          </button>
           <button class="dock-btn ghost" id="blurBtn" type="button" title="Toggle background blur (L)">
             Blur <kbd>L</kbd>
           </button>
@@ -143,6 +159,6 @@
     </main>
   </div>
 
-  <script type="module" src="./app.js?v=3"></script>
+  <script type="module" src="./app.js?v=4"></script>
 </body>
 </html>

@@ -58,6 +58,7 @@ const startNote = document.getElementById("startNote");
 
 const toggleVanishBtn = document.getElementById("toggleVanishBtn");
 const resetBtn = document.getElementById("resetBtn");
+const soundBtn = document.getElementById("soundBtn");
 const blurBtn = document.getElementById("blurBtn");
 const debugBtn = document.getElementById("debugBtn");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
@@ -70,6 +71,9 @@ const fadeDurationInput = document.getElementById("fadeDurationInput");
 const fadeDurationOut = document.getElementById("fadeDurationOut");
 const holdTimeInput = document.getElementById("holdTimeInput");
 const holdTimeOut = document.getElementById("holdTimeOut");
+const soundToggle = document.getElementById("soundToggle");
+const soundVolumeInput = document.getElementById("soundVolumeInput");
+const soundVolumeOut = document.getElementById("soundVolumeOut");
 const blurToggle = document.getElementById("blurToggle");
 const blurStrengthInput = document.getElementById("blurStrengthInput");
 const blurStrengthOut = document.getElementById("blurStrengthOut");
@@ -121,10 +125,133 @@ let running = false;
 let rafId = null;
 
 let mirror = true;
+let soundEnabled = true;
+let soundVolume = 0.7;
 let blurBackground = false;
 let blurAmount = 12;
 let showDebug = false;
 let showHud = true;
+
+// Web Audio synthesized teleport sound effects (no external audio files needed)
+let audioCtx = null;
+let noiseBuffer = null;
+
+function ensureAudioContext() {
+  const AudioCtor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtor) return null;
+  if (!audioCtx) {
+    audioCtx = new AudioCtor();
+  }
+  if (audioCtx.state === "suspended") {
+    audioCtx.resume().catch(() => {});
+  }
+  if (!noiseBuffer) {
+    const length = Math.floor(audioCtx.sampleRate * 0.45);
+    noiseBuffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < length; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+  }
+  return audioCtx;
+}
+
+function playTeleportSound(isVanishing) {
+  if (!soundEnabled || soundVolume <= 0) return;
+  const ctx = ensureAudioContext();
+  if (!ctx) return;
+
+  const t = ctx.currentTime;
+  const master = ctx.createGain();
+  master.gain.setValueAtTime(soundVolume * 0.45, t);
+  master.connect(ctx.destination);
+
+  if (isVanishing) {
+    // Upward zip chirp (teleport vanish)
+    const osc1 = ctx.createOscillator();
+    const g1 = ctx.createGain();
+    osc1.type = "triangle";
+    osc1.frequency.setValueAtTime(460, t);
+    osc1.frequency.exponentialRampToValueAtTime(2600, t + 0.22);
+    g1.gain.setValueAtTime(0.001, t);
+    g1.gain.linearRampToValueAtTime(0.65, t + 0.015);
+    g1.gain.exponentialRampToValueAtTime(0.001, t + 0.26);
+    osc1.connect(g1).connect(master);
+    osc1.start(t);
+    osc1.stop(t + 0.28);
+
+    // High shimmer overtone
+    const osc2 = ctx.createOscillator();
+    const g2 = ctx.createGain();
+    osc2.type = "sine";
+    osc2.frequency.setValueAtTime(920, t);
+    osc2.frequency.exponentialRampToValueAtTime(4200, t + 0.19);
+    g2.gain.setValueAtTime(0.001, t);
+    g2.gain.linearRampToValueAtTime(0.28, t + 0.01);
+    g2.gain.exponentialRampToValueAtTime(0.001, t + 0.21);
+    osc2.connect(g2).connect(master);
+    osc2.start(t);
+    osc2.stop(t + 0.23);
+
+    // Airy downward-swept whoosh
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.Q.setValueAtTime(1.4, t);
+    filter.frequency.setValueAtTime(2400, t);
+    filter.frequency.exponentialRampToValueAtTime(420, t + 0.34);
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.001, t);
+    ng.gain.linearRampToValueAtTime(0.55, t + 0.03);
+    ng.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+    noise.connect(filter).connect(ng).connect(master);
+    noise.start(t);
+    noise.stop(t + 0.38);
+  } else {
+    // Rising materialize whoosh
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.Q.setValueAtTime(1.3, t);
+    filter.frequency.setValueAtTime(380, t);
+    filter.frequency.exponentialRampToValueAtTime(2500, t + 0.2);
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.001, t);
+    ng.gain.linearRampToValueAtTime(0.5, t + 0.08);
+    ng.gain.exponentialRampToValueAtTime(0.001, t + 0.26);
+    noise.connect(filter).connect(ng).connect(master);
+    noise.start(t);
+    noise.stop(t + 0.28);
+
+    // Downward-settling teleport pop
+    const osc1 = ctx.createOscillator();
+    const g1 = ctx.createGain();
+    osc1.type = "sine";
+    osc1.frequency.setValueAtTime(2100, t);
+    osc1.frequency.exponentialRampToValueAtTime(540, t + 0.2);
+    g1.gain.setValueAtTime(0.001, t);
+    g1.gain.linearRampToValueAtTime(0.6, t + 0.015);
+    g1.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+    osc1.connect(g1).connect(master);
+    osc1.start(t);
+    osc1.stop(t + 0.27);
+
+    // Gentle arrival chime
+    const osc2 = ctx.createOscillator();
+    const g2 = ctx.createGain();
+    osc2.type = "triangle";
+    osc2.frequency.setValueAtTime(1046.5, t + 0.06);
+    osc2.frequency.exponentialRampToValueAtTime(1318.5, t + 0.16);
+    g2.gain.setValueAtTime(0.001, t + 0.06);
+    g2.gain.linearRampToValueAtTime(0.24, t + 0.08);
+    g2.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+    osc2.connect(g2).connect(master);
+    osc2.start(t + 0.06);
+    osc2.stop(t + 0.38);
+  }
+}
 
 // Automatic learned background state
 let bgPixels = null;       // Float32Array (w * h * 3)
@@ -961,10 +1088,7 @@ function loop() {
     // Always detect gesture on the RAW frame so the same action works while vanished
     const gesture = detectGesture(nowSec, tsMs);
     if (gesture.triggered) {
-      if (!stateMachine.isVanishedOrVanishing && bgDirty) {
-        rebuildBackgroundCanvas(w, h, nowSec);
-      }
-      stateMachine.toggle(nowSec);
+      toggleVanishNow(nowSec);
     }
 
     const { state, eased } = stateMachine.update(nowSec);
@@ -994,12 +1118,20 @@ function toggleFullscreen() {
   }
 }
 
-function toggleVanishNow() {
-  const nowSec = performance.now() / 1000;
+function toggleVanishNow(nowSec = performance.now() / 1000) {
   if (!stateMachine.isVanishedOrVanishing && bgDirty) {
     rebuildBackgroundCanvas(rawCanvas.width, rawCanvas.height, nowSec);
   }
   stateMachine.toggle(nowSec);
+  playTeleportSound(stateMachine.isVanishedOrVanishing);
+}
+
+function setSoundEnabled(enabled) {
+  soundEnabled = Boolean(enabled);
+  soundToggle.checked = soundEnabled;
+  soundVolumeInput.disabled = !soundEnabled;
+  soundBtn.classList.toggle("active", soundEnabled);
+  soundBtn.classList.toggle("ghost", !soundEnabled);
 }
 
 function setBlurEnabled(enabled) {
@@ -1016,6 +1148,7 @@ function setBlurEnabled(enabled) {
 startBtn.addEventListener("click", async () => {
   startBtn.disabled = true;
   try {
+    ensureAudioContext();
     await startCamera();
     await initModels();
     startOverlay.classList.add("hidden");
@@ -1033,7 +1166,7 @@ startBtn.addEventListener("click", async () => {
   }
 });
 
-toggleVanishBtn.addEventListener("click", toggleVanishNow);
+toggleVanishBtn.addEventListener("click", () => toggleVanishNow());
 resetBtn.addEventListener("click", () => {
   stateMachine.forceVisible();
   holdTracker.reset();
@@ -1042,6 +1175,9 @@ resetBtn.addEventListener("click", () => {
 resetBgBtn.addEventListener("click", () => {
   stateMachine.forceVisible();
   resetLearnedBackground();
+});
+soundBtn.addEventListener("click", () => {
+  setSoundEnabled(!soundEnabled);
 });
 blurBtn.addEventListener("click", () => {
   setBlurEnabled(!blurBackground);
@@ -1081,6 +1217,16 @@ holdTimeInput.addEventListener("input", () => {
   holdTimeOut.textContent = `${val.toFixed(2)}s`;
 });
 
+soundToggle.addEventListener("change", () => {
+  setSoundEnabled(soundToggle.checked);
+});
+
+soundVolumeInput.addEventListener("input", () => {
+  const pct = parseInt(soundVolumeInput.value, 10);
+  soundVolume = pct / 100;
+  soundVolumeOut.textContent = `${pct}%`;
+});
+
 blurToggle.addEventListener("change", () => {
   setBlurEnabled(blurToggle.checked);
 });
@@ -1116,6 +1262,8 @@ window.addEventListener("keydown", (e) => {
     stateMachine.forceVisible();
     holdTracker.reset();
     prevMask = null;
+  } else if (key === "m") {
+    setSoundEnabled(!soundEnabled);
   } else if (key === "l") {
     setBlurEnabled(!blurBackground);
   } else if (key === "d") {
@@ -1138,6 +1286,7 @@ window.addEventListener("beforeunload", () => {
   handLandmarker?.close?.();
   faceDetector?.close?.();
   imageSegmenter?.close?.();
+  audioCtx?.close?.().catch?.(() => {});
 });
 
 setStatus("loading", "Ready");
