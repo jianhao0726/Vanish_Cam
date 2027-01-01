@@ -33,12 +33,14 @@ const SEG_WIDTH = 320;
 const SEG_HEIGHT = 180;
 
 // Automatic person-free background learning settings
-const BG_PERSON_THRESHOLD = 0.14; // Pixels above this are treated as person/shadow
-const BG_DILATE_RADIUS = 8;       // Safety pad on 320x180 mask so hair/edges never leak into bg
+const BG_PERSON_THRESHOLD = 0.24; // Pixels above this are treated as person/shadow
+const BG_DILATE_RADIUS = 4;       // Safety pad on 320x180 mask so hair/edges never leak into bg
 const BG_LEARN_ALPHA = 0.08;      // Gradual adaptation to lighting shifts
 const BG_LEARN_EVERY_N = 4;       // Update learned bg every Nth visible frame for high FPS
 const BG_WARMUP_FRAMES = 6;       // Update every frame during initial startup
-const BG_HOLE_BLUR_PX = 20;       // Softens ONLY never-seen occluded areas behind you
+const BG_INPAINT_W = 160;         // Coarse grid for smooth 360° harmonic hole fill
+const BG_INPAINT_H = 90;
+const BG_INPAINT_ITERS = 12;      // Laplace smoothing passes inside unknown hole only
 
 // DOM references
 const stage = document.getElementById("stage");
@@ -617,15 +619,203 @@ function updateAutoBackground(rawMask, mw, mh, w, h) {
 }
 
 /**
+ * Smooth 360° pull-push pyramid + 2D Laplace harmonic inpainting on a compact
+ * grid (160x90). Unlike horizontal scanlines, this propagates room colors
+ * seamlessly from ALL directions (top, left, right, bottom) with zero streaks.
+ */
+function buildHarmonicInpaintCanvas(w, h) {
+  const iw = BG_INPAINT_W;
+  const ih = BG_INPAINT_H;
+  const iLen = iw * ih;
+  const rgb0 = new Float32Array(iLen * 3);
+  const wgt0 = new Float32Array(iLen);
+
+  // Average only known real background pixels into each coarse cell
+  for (let y = 0; y < h; y++) {
+    const cy = Math.min(ih - 1, Math.floor((y * ih) / h));
+    const row = y * w;
+    const cRow = cy * iw;
+    for (let x = 0; x < w; x++) {
+      const idx = row + x;
+      if (!bgKnown[idx]) continue;
+      const cx = Math.min(iw - 1, Math.floor((x * iw) / w));
+      const ci = cRow + cx;
+      const p3 = idx * 3;
+      const c3 = ci * 3;
+      rgb0[c3] += bgPixels[p3];
+      rgb0[c3 + 1] += bgPixels[p3 + 1];
+      rgb0[c3 + 2] += bgPixels[p3 + 2];
+      wgt0[ci] += 1;
+    }
+  }
+
+  const valid0 = new Uint8Array(iLen);
+  const pinned = new Uint8Array(iLen);
+  for (let i = 0; i < iLen; i++) {
+    if (wgt0[i] > 0) {
+      const inv = 1 / wgt0[i];
+      const p3 = i * 3;
+      rgb0[p3] *= inv;
+      rgb0[p3 + 1] *= inv;
+      rgb0[p3 + 2] *= inv;
+      valid0[i] = 1;
+      pinned[i] = 1;
+    }
+  }
+
+  // Pull phase (build valid-only pyramid downward)
+  const levels = [{ w: iw, h: ih, rgb: rgb0, valid: valid0 }];
+  while (levels[levels.length - 1].w > 2 && levels[levels.length - 1].h > 2) {
+    const prev = levels[levels.length - 1];
+    const nw = Math.max(1, Math.ceil(prev.w / 2));
+    const nh = Math.max(1, Math.ceil(prev.h / 2));
+    const nRgb = new Float32Array(nw * nh * 3);
+    const nValid = new Uint8Array(nw * nh);
+
+    for (let y = 0; y < nh; y++) {
+      for (let x = 0; x < nw; x++) {
+        let r = 0, g = 0, b = 0, cnt = 0;
+        for (let dy = 0; dy < 2; dy++) {
+          const py = y * 2 + dy;
+          if (py >= prev.h) continue;
+          for (let dx = 0; dx < 2; dx++) {
+            const px = x * 2 + dx;
+            if (px >= prev.w) continue;
+            const pi = py * prev.w + px;
+            if (!prev.valid[pi]) continue;
+            const p3 = pi * 3;
+            r += prev.rgb[p3];
+            g += prev.rgb[p3 + 1];
+            b += prev.rgb[p3 + 2];
+            cnt += 1;
+          }
+        }
+        if (cnt > 0) {
+          const ni = y * nw + x;
+          const n3 = ni * 3;
+          nRgb[n3] = r / cnt;
+          nRgb[n3 + 1] = g / cnt;
+          nRgb[n3 + 2] = b / cnt;
+          nValid[ni] = 1;
+        }
+      }
+    }
+    levels.push({ w: nw, h: nh, rgb: nRgb, valid: nValid });
+  }
+
+  // Ensure the coarsest level has no empty cells (prevents black patches if 1 side is 100% occluded)
+  const top = levels[levels.length - 1];
+  let topR = 0, topG = 0, topB = 0, topCnt = 0;
+  for (let i = 0; i < top.valid.length; i++) {
+    if (!top.valid[i]) continue;
+    const p3 = i * 3;
+    topR += top.rgb[p3];
+    topG += top.rgb[p3 + 1];
+    topB += top.rgb[p3 + 2];
+    topCnt += 1;
+  }
+  if (topCnt > 0) {
+    topR /= topCnt;
+    topG /= topCnt;
+    topB /= topCnt;
+    for (let i = 0; i < top.valid.length; i++) {
+      if (top.valid[i]) continue;
+      const p3 = i * 3;
+      top.rgb[p3] = topR;
+      top.rgb[p3 + 1] = topG;
+      top.rgb[p3 + 2] = topB;
+      top.valid[i] = 1;
+    }
+  }
+
+  // Push phase (bilinearly fill holes from coarser valid levels)
+  for (let l = levels.length - 2; l >= 0; l--) {
+    const fine = levels[l];
+    const coarse = levels[l + 1];
+    for (let y = 0; y < fine.h; y++) {
+      const fy = ((y + 0.5) * coarse.h) / fine.h - 0.5;
+      const y0 = Math.max(0, Math.min(coarse.h - 1, Math.floor(fy)));
+      const y1 = Math.max(0, Math.min(coarse.h - 1, y0 + 1));
+      const ty = Math.max(0, Math.min(1, fy - y0));
+      for (let x = 0; x < fine.w; x++) {
+        const fi = y * fine.w + x;
+        if (fine.valid[fi]) continue;
+        const fx = ((x + 0.5) * coarse.w) / fine.w - 0.5;
+        const x0 = Math.max(0, Math.min(coarse.w - 1, Math.floor(fx)));
+        const x1 = Math.max(0, Math.min(coarse.w - 1, x0 + 1));
+        const tx = Math.max(0, Math.min(1, fx - x0));
+
+        const i00 = (y0 * coarse.w + x0) * 3;
+        const i10 = (y0 * coarse.w + x1) * 3;
+        const i01 = (y1 * coarse.w + x0) * 3;
+        const i11 = (y1 * coarse.w + x1) * 3;
+        const w00 = (1 - tx) * (1 - ty);
+        const w10 = tx * (1 - ty);
+        const w01 = (1 - tx) * ty;
+        const w11 = tx * ty;
+
+        const f3 = fi * 3;
+        fine.rgb[f3] = coarse.rgb[i00] * w00 + coarse.rgb[i10] * w10 + coarse.rgb[i01] * w01 + coarse.rgb[i11] * w11;
+        fine.rgb[f3 + 1] = coarse.rgb[i00 + 1] * w00 + coarse.rgb[i10 + 1] * w10 + coarse.rgb[i01 + 1] * w01 + coarse.rgb[i11 + 1] * w11;
+        fine.rgb[f3 + 2] = coarse.rgb[i00 + 2] * w00 + coarse.rgb[i10 + 2] * w10 + coarse.rgb[i01 + 2] * w01 + coarse.rgb[i11 + 2] * w11;
+        fine.valid[fi] = 1;
+      }
+    }
+  }
+
+  // Harmonic Laplace relaxation strictly inside hole cells for organic 360° blending
+  let cur = rgb0;
+  let nxt = new Float32Array(iLen * 3);
+  for (let iter = 0; iter < BG_INPAINT_ITERS; iter++) {
+    nxt.set(cur);
+    for (let y = 0; y < ih; y++) {
+      const yUp = y > 0 ? y - 1 : 0;
+      const yDn = y < ih - 1 ? y + 1 : ih - 1;
+      for (let x = 0; x < iw; x++) {
+        const ci = y * iw + x;
+        if (pinned[ci]) continue;
+        const xLt = x > 0 ? x - 1 : 0;
+        const xRt = x < iw - 1 ? x + 1 : iw - 1;
+        const a = (y * iw + xLt) * 3;
+        const b = (y * iw + xRt) * 3;
+        const c = (yUp * iw + x) * 3;
+        const d = (yDn * iw + x) * 3;
+        const p3 = ci * 3;
+        nxt[p3] = (cur[a] + cur[b] + cur[c] + cur[d]) * 0.25;
+        nxt[p3 + 1] = (cur[a + 1] + cur[b + 1] + cur[c + 1] + cur[d + 1]) * 0.25;
+        nxt[p3 + 2] = (cur[a + 2] + cur[b + 2] + cur[c + 2] + cur[d + 2]) * 0.25;
+      }
+    }
+    const tmp = cur;
+    cur = nxt;
+    nxt = tmp;
+  }
+
+  if (bgBlurCanvas.width !== iw || bgBlurCanvas.height !== ih) {
+    bgBlurCanvas.width = iw;
+    bgBlurCanvas.height = ih;
+  }
+  const smallImg = bgBlurCtx.createImageData(iw, ih);
+  const sd = smallImg.data;
+  for (let i = 0; i < iLen; i++) {
+    const p3 = i * 3;
+    const p4 = i * 4;
+    sd[p4] = Math.round(Math.max(0, Math.min(255, cur[p3])));
+    sd[p4 + 1] = Math.round(Math.max(0, Math.min(255, cur[p3 + 1])));
+    sd[p4 + 2] = Math.round(Math.max(0, Math.min(255, cur[p3 + 2])));
+    sd[p4 + 3] = 255;
+  }
+  bgBlurCtx.putImageData(smallImg, 0, 0);
+}
+
+/**
  * Renders the learned background to bgCanvas:
- *  - Every real revealed background pixel (bgKnown === 1) is copied RAZOR SHARP.
- *  - Any still-occluded region behind you (bgKnown === 0) is smoothly filled via
- *    distance-weighted horizontal interpolation + soft blur ONLY inside the hole,
- *    so there is never a ghost silhouette or streak lines even if you vanish immediately.
+ *  - Every real revealed background pixel (bgKnown === 1) stays RAZOR SHARP.
+ *  - Any still-occluded region behind you (bgKnown === 0) is filled with the
+ *    360° pull-push harmonic inpaint canvas, feathered smoothly at the seam.
  */
 function rebuildBackgroundCanvas(w, h, nowSec) {
   if (!bgPixels || !bgKnown || bgKnownCount === 0) {
-    // Fallback if literally 100% of frame was covered so far
     bgCtx.drawImage(rawCanvas, 0, 0, w, h);
     bgHasCanvas = true;
     bgDirty = false;
@@ -634,165 +824,73 @@ function rebuildBackgroundCanvas(w, h, nowSec) {
   }
 
   const total = w * h;
+  const hasAnyHole = bgKnownCount < total;
+
+  // Build crisp full-res layer for all confirmed real background pixels
   const imgData = bgFillCtx.createImageData(w, h);
   const out = imgData.data;
-  const holeImg = bgHoleMaskCtx.createImageData(w, h);
-  const holeOut = holeImg.data;
-  const rowHasKnown = new Uint8Array(h);
-  let hasAnyHole = bgKnownCount < total;
+  const holeImg = hasAnyHole ? bgHoleMaskCtx.createImageData(w, h) : null;
+  const holeOut = holeImg ? holeImg.data : null;
 
-  // Scratch row arrays for distance-weighted horizontal fill
-  const leftDist = new Int32Array(w);
-  const leftR = new Float32Array(w);
-  const leftG = new Float32Array(w);
-  const leftB = new Float32Array(w);
-
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    let lastX = -1;
-    let lr = 0, lg = 0, lb = 0;
-
-    // Left-to-right pass
-    for (let x = 0; x < w; x++) {
-      const idx = row + x;
-      if (bgKnown[idx]) {
-        const p3 = idx * 3;
-        lr = bgPixels[p3];
-        lg = bgPixels[p3 + 1];
-        lb = bgPixels[p3 + 2];
-        lastX = x;
-        rowHasKnown[y] = 1;
-        leftDist[x] = 0;
-        leftR[x] = lr;
-        leftG[x] = lg;
-        leftB[x] = lb;
-      } else if (lastX >= 0) {
-        leftDist[x] = x - lastX;
-        leftR[x] = lr;
-        leftG[x] = lg;
-        leftB[x] = lb;
-      } else {
-        leftDist[x] = 1e9;
+  for (let i = 0; i < total; i++) {
+    const p4 = i * 4;
+    if (bgKnown[i]) {
+      const p3 = i * 3;
+      out[p4] = Math.round(bgPixels[p3]);
+      out[p4 + 1] = Math.round(bgPixels[p3 + 1]);
+      out[p4 + 2] = Math.round(bgPixels[p3 + 2]);
+      out[p4 + 3] = 255;
+      if (holeOut) holeOut[p4 + 3] = 0;
+    } else {
+      out[p4 + 3] = 0;
+      if (holeOut) {
+        holeOut[p4] = 255;
+        holeOut[p4 + 1] = 255;
+        holeOut[p4 + 2] = 255;
+        holeOut[p4 + 3] = 255;
       }
-    }
-
-    // Right-to-left pass & write exact or interpolated RGB
-    let nextX = -1;
-    let rr = 0, rg = 0, rb = 0;
-    for (let x = w - 1; x >= 0; x--) {
-      const idx = row + x;
-      const p4 = idx * 4;
-      if (bgKnown[idx]) {
-        const p3 = idx * 3;
-        rr = bgPixels[p3];
-        rg = bgPixels[p3 + 1];
-        rb = bgPixels[p3 + 2];
-        nextX = x;
-        out[p4] = Math.round(rr);
-        out[p4 + 1] = Math.round(rg);
-        out[p4 + 2] = Math.round(rb);
-        out[p4 + 3] = 255;
-        holeOut[p4 + 3] = 0; // known pixel stays crisp
-        continue;
-      }
-
-      holeOut[p4] = 255;
-      holeOut[p4 + 1] = 255;
-      holeOut[p4 + 2] = 255;
-      holeOut[p4 + 3] = 255; // mark as hole to soften
-
-      const dL = leftDist[x];
-      const dR = nextX >= 0 ? nextX - x : 1e9;
-      if (dL < 1e9 && dR < 1e9) {
-        const invSum = 1 / (dL + dR);
-        out[p4] = Math.round((leftR[x] * dR + rr * dL) * invSum);
-        out[p4 + 1] = Math.round((leftG[x] * dR + rg * dL) * invSum);
-        out[p4 + 2] = Math.round((leftB[x] * dR + rb * dL) * invSum);
-        out[p4 + 3] = 255;
-      } else if (dL < 1e9) {
-        out[p4] = Math.round(leftR[x]);
-        out[p4 + 1] = Math.round(leftG[x]);
-        out[p4 + 2] = Math.round(leftB[x]);
-        out[p4 + 3] = 255;
-      } else if (dR < 1e9) {
-        out[p4] = Math.round(rr);
-        out[p4 + 1] = Math.round(rg);
-        out[p4 + 2] = Math.round(rb);
-        out[p4 + 3] = 255;
-      } else {
-        out[p4 + 3] = 255;
-      }
-    }
-  }
-
-  // Fill any rare row that was 100% occluded from the nearest known row
-  for (let y = 0; y < h; y++) {
-    if (rowHasKnown[y]) continue;
-    let srcY = -1;
-    for (let offset = 1; offset < h; offset++) {
-      if (y - offset >= 0 && rowHasKnown[y - offset]) {
-        srcY = y - offset;
-        break;
-      }
-      if (y + offset < h && rowHasKnown[y + offset]) {
-        srcY = y + offset;
-        break;
-      }
-    }
-    if (srcY >= 0) {
-      const dstStart = y * w * 4;
-      const srcStart = srcY * w * 4;
-      out.set(out.subarray(srcStart, srcStart + w * 4), dstStart);
     }
   }
 
   bgFillCtx.putImageData(imgData, 0, 0);
 
-  // Draw sharp known pixels directly
   bgCtx.save();
   bgCtx.globalAlpha = 1;
   bgCtx.filter = "none";
-  bgCtx.drawImage(bgFillCanvas, 0, 0, w, h);
+  bgCtx.imageSmoothingEnabled = true;
+  bgCtx.imageSmoothingQuality = "high";
 
-  // Soften ONLY never-seen occluded holes so real background pixels stay razor sharp
   if (hasAnyHole) {
+    // 1. Draw seamless 360° harmonic fill underneath
+    buildHarmonicInpaintCanvas(w, h);
+    bgCtx.drawImage(bgBlurCanvas, 0, 0, w, h);
+
+    // 2. Overlay every real revealed background pixel razor-sharp on top
+    bgCtx.drawImage(bgFillCanvas, 0, 0, w, h);
+
+    // 3. Softly feather the boundary seam so real -> estimated transition is natural
     bgHoleMaskCtx.putImageData(holeImg, 0, 0);
-
-    bgBlurCtx.save();
-    if (supportsCanvasFilter) {
-      const pad = BG_HOLE_BLUR_PX * 2;
-      bgBlurCtx.filter = `blur(${BG_HOLE_BLUR_PX}px)`;
-      bgBlurCtx.drawImage(bgFillCanvas, -pad, -pad, w + pad * 2, h + pad * 2);
-      bgBlurCtx.filter = "none";
-    } else {
-      const bw = Math.max(24, Math.round(w * 0.08));
-      const bh = Math.max(14, Math.round(h * 0.08));
-      blurCanvas.width = bw;
-      blurCanvas.height = bh;
-      blurCtx.drawImage(bgFillCanvas, 0, 0, bw, bh);
-      bgBlurCtx.imageSmoothingEnabled = true;
-      bgBlurCtx.imageSmoothingQuality = "high";
-      bgBlurCtx.drawImage(blurCanvas, 0, 0, w, h);
-    }
-    bgBlurCtx.restore();
-
-    // Softly feather the hole seam itself so transition from real pixel -> fill is invisible
     bgTempCtx.save();
     bgTempCtx.clearRect(0, 0, w, h);
     bgTempCtx.globalCompositeOperation = "source-over";
     if (supportsCanvasFilter) {
-      bgTempCtx.filter = "blur(6px)";
+      bgTempCtx.filter = "blur(10px)";
       bgTempCtx.drawImage(bgHoleMaskCanvas, 0, 0, w, h);
       bgTempCtx.filter = "none";
     } else {
       bgTempCtx.drawImage(bgHoleMaskCanvas, 0, 0, w, h);
     }
     bgTempCtx.globalCompositeOperation = "source-in";
+    bgTempCtx.imageSmoothingEnabled = true;
+    bgTempCtx.imageSmoothingQuality = "high";
     bgTempCtx.drawImage(bgBlurCanvas, 0, 0, w, h);
     bgTempCtx.restore();
 
     bgCtx.drawImage(bgTempCanvas, 0, 0, w, h);
+  } else {
+    bgCtx.drawImage(bgFillCanvas, 0, 0, w, h);
   }
+
   bgCtx.restore();
 
   bgHasCanvas = true;
